@@ -1,4 +1,6 @@
 import Cocoa
+import Darwin
+import ImageIO
 
 // Custom-drawn toggle. NSSwitch can't show its accent inside a menu (the menu's vibrant, non-key
 // window draws the implicit accent gray), so we render the track + knob as layers and fill the
@@ -248,12 +250,18 @@ final class SessionRowView: NSView {
 
 final class StatusController: NSObject, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let stateDir = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/statusbar/state.d")
+    let stateDir: String = {
+        let home = ProcessInfo.processInfo.environment["CODEX_STATUSBAR_HOME"] ?? NSHomeDirectory()
+        return (home as NSString).appendingPathComponent(".codex/statusbar/state.d")
+    }()
     let codexDesktopBundleID = "com.openai.codex"
     var installPromptVisible = false
 
     var pollTimer: Timer?
     var animTimer: Timer?
+    var stateWatcher: DispatchSourceFileSystemObject?
+    var pendingStateRefresh: DispatchWorkItem?
+    var codexDesktopIsRunning = false
 
     let launchedAt = Date()
     var notNeededSince: Date?
@@ -305,12 +313,23 @@ final class StatusController: NSObject, NSMenuDelegate {
     var activeAnimation = PetAnimation.idle
     var animationStartedAt: Double = Date().timeIntervalSince1970
     var activeDotColor: NSColor?
+    var lastRenderedTitle: String?
+    var lastAnimationEnabled: Bool?
+    var needsRender = true
+
+    struct TranscriptProbe {
+        let path: String
+        let turnID: String
+        let size: UInt64
+        let modifiedAt: Date
+        let aborted: Bool
+    }
+    var transcriptProbes: [String: TranscriptProbe] = [:]
 
     let amber = NSColor(srgbRed: 0.95, green: 0.73, blue: 0.18, alpha: 1) // "awaiting permission" yellow dot
     var animateIcon = true
     var showTimer = false
     var petDisplaySize = PetDisplaySize.normal
-    let fps: Double = 20
 
     override init() {
         super.init()
@@ -323,9 +342,20 @@ final class StatusController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+        codexDesktopIsRunning = NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier == codexDesktopBundleID
+        }
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(self, selector: #selector(workspaceApplicationLaunched(_:)),
+                                           name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(workspaceApplicationTerminated(_:)),
+                                           name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        startStateWatcher()
         render(label: "", animation: .idle, labelStartedAt: 0,
                animationStartedAt: launchedAt.timeIntervalSince1970)
-        let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = 0.15
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
         tick()
@@ -771,6 +801,7 @@ final class StatusController: NSObject, NSMenuDelegate {
                 try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: codexConfigURL.path)
             }
             selectedPet = loadSelectedPet()
+            invalidatePetRenderCache()
             evaluate()
         } catch {
             showPetError("Codex Status Bar could not save your pet selection. \(error.localizedDescription)")
@@ -781,11 +812,13 @@ final class StatusController: NSObject, NSMenuDelegate {
         guard let points = sender.representedObject as? Int else { return }
         petDisplaySize = PetDisplaySize.from(persistedPoints: points)
         UserDefaults.standard.set(petDisplaySize.points, forKey: "petIconSize")
+        invalidatePetRenderCache()
         evaluate()
     }
 
     @objc func reloadPet() {
         selectedPet = loadSelectedPet()
+        invalidatePetRenderCache()
         evaluate()
     }
 
@@ -824,13 +857,62 @@ final class StatusController: NSObject, NSMenuDelegate {
         try? p.run()
     }
 
+    @objc func workspaceApplicationLaunched(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == codexDesktopBundleID else { return }
+        codexDesktopIsRunning = true
+        notNeededSince = nil
+    }
+
+    @objc func workspaceApplicationTerminated(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == codexDesktopBundleID else { return }
+        codexDesktopIsRunning = false
+        checkLifecycle()
+    }
+
+    func startStateWatcher() {
+        guard stateWatcher == nil else { return }
+        let descriptor = Darwin.open(stateDir, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let watcher = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .delete, .rename],
+            queue: .main
+        )
+        watcher.setEventHandler { [weak self] in
+            guard let self, let watcher = self.stateWatcher else { return }
+            let flags = watcher.data
+            if flags.contains(.delete) || flags.contains(.rename) {
+                watcher.cancel()
+                self.stateWatcher = nil
+                try? FileManager.default.createDirectory(atPath: self.stateDir, withIntermediateDirectories: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.startStateWatcher() }
+            }
+            self.scheduleStateRefresh()
+        }
+        watcher.setCancelHandler { Darwin.close(descriptor) }
+        watcher.resume()
+        stateWatcher = watcher
+    }
+
+    func scheduleStateRefresh() {
+        pendingStateRefresh?.cancel()
+        let refresh = DispatchWorkItem { [weak self] in
+            self?.pendingStateRefresh = nil
+            self?.tick()
+        }
+        pendingStateRefresh = refresh
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: refresh)
+    }
+
 
     // MARK: state polling
 
     func tick() {
-        checkLifecycle()
         reloadSessions()
         evaluate()
+        checkLifecycle()
         if menuIsOpen { refreshOpenMenuRows() }
     }
 
@@ -882,6 +964,7 @@ final class StatusController: NSObject, NSMenuDelegate {
             }
             sessions[id] = s
         }
+        transcriptProbes = transcriptProbes.filter { sessions[$0.key] != nil }
 
         // Same-named projects (two clones/worktrees of one repo) get a parent-folder qualifier
         // ("work/myrepo" vs "tmp/myrepo") so their rows stay tellable apart. Runs after the reap so
@@ -936,31 +1019,49 @@ final class StatusController: NSObject, NSMenuDelegate {
         if StatusPolicy.isWorking(s.state) || s.state == "permission" {
             let cap: Double = s.state == "permission" ? 7200 : 900
             if now - s.ts > cap { return "idle" }
-            if turnWasAborted(transcriptPath: s.transcript, turnID: s.turnID) { return "idle" }
+            if turnWasAborted(s) { return "idle" }
             return s.state
         }
         return StatusPolicy.effectiveState(rawState: s.state, age: max(0, now - s.ts))
     }
 
-    func turnWasAborted(transcriptPath: String, turnID: String) -> Bool {
-        guard !transcriptPath.isEmpty, !turnID.isEmpty,
-              let handle = FileHandle(forReadingAtPath: transcriptPath) else { return false }
+    func turnWasAborted(_ session: Session) -> Bool {
+        guard !session.transcript.isEmpty, !session.turnID.isEmpty,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: session.transcript),
+              let size = (attributes[.size] as? NSNumber)?.uint64Value,
+              let modifiedAt = attributes[.modificationDate] as? Date else {
+            transcriptProbes[session.id] = nil
+            return false
+        }
+        if let cached = transcriptProbes[session.id],
+           cached.path == session.transcript,
+           cached.turnID == session.turnID,
+           cached.size == size,
+           cached.modifiedAt == modifiedAt {
+            return cached.aborted
+        }
+        guard let handle = FileHandle(forReadingAtPath: session.transcript) else { return false }
         defer { try? handle.close() }
-        let size = (try? handle.seekToEnd()) ?? 0
         let window: UInt64 = 32 * 1024
         try? handle.seek(toOffset: size > window ? size - window : 0)
         guard let data = try? handle.readToEnd() else { return false }
-        return StatusPolicy.turnWasAborted(in: data, turnID: turnID)
+        let aborted = StatusPolicy.turnWasAborted(in: data, turnID: session.turnID)
+        transcriptProbes[session.id] = TranscriptProbe(
+            path: session.transcript,
+            turnID: session.turnID,
+            size: size,
+            modifiedAt: modifiedAt,
+            aborted: aborted
+        )
+        return aborted
     }
 
 
     // MARK: self-quit lifecycle
 
     func codexDesktopRunning() -> Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == codexDesktopBundleID }
+        codexDesktopIsRunning
     }
-
-    func sessionCount() -> Int { stateFileNames().count }
 
     // Liveness probe: is this session's parent Codex process still alive? kill(pid,0) returns 0 if the
     // process exists; EPERM = exists but not ours (won't happen, same user); ESRCH = gone.
@@ -975,7 +1076,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         let now = Date()
         if installPromptVisible { notNeededSince = nil; return }
         if now.timeIntervalSince(launchedAt) < launchGrace { return }
-        if codexDesktopRunning() || sessionCount() > 0 {
+        if codexDesktopRunning() || !sessions.isEmpty {
             notNeededSince = nil
             return
         }
@@ -991,26 +1092,36 @@ final class StatusController: NSObject, NSMenuDelegate {
     func render(label: String, animation: PetAnimation, labelStartedAt: Double,
                 animationStartedAt: Double, dotColor: NSColor? = nil) {
         guard let button = statusItem.button else { return }
+        let shouldAnimate = StatusPolicy.shouldAnimate(
+            userEnabled: animateIcon,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        let changed = needsRender
+            || activeBase != label
+            || activeAnimation != animation
+            || self.animationStartedAt != animationStartedAt
+            || startedAt != labelStartedAt
+            || colorKey(activeDotColor) != colorKey(dotColor)
+            || lastAnimationEnabled != shouldAnimate
+        guard changed else {
+            applyTitle()
+            return
+        }
+
+        needsRender = false
         button.contentTintColor = nil // we paint the icon color ourselves; template-tint is unreliable
         activeBase = label
         activeAnimation = animation
         self.animationStartedAt = animationStartedAt
         activeDotColor = dotColor
         startedAt = labelStartedAt
+        lastAnimationEnabled = shouldAnimate
+        animTimer?.invalidate()
+        animTimer = nil
 
-        let shouldAnimate = StatusPolicy.shouldAnimate(
-            userEnabled: animateIcon,
-            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        )
         if shouldAnimate {
-            if animTimer == nil {
-                let t = Timer(timeInterval: 1.0 / fps, repeats: true) { [weak self] _ in self?.animStep() }
-                RunLoop.main.add(t, forMode: .common)
-                animTimer = t
-            }
             animStep()
         } else {
-            animTimer?.invalidate(); animTimer = nil
             button.image = petIcon(animation: animation, column: 0, dotColor: dotColor)
         }
         applyTitle()
@@ -1018,10 +1129,28 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 
     func animStep() {
+        animTimer?.invalidate()
+        animTimer = nil
         let elapsed = max(0, Int((Date().timeIntervalSince1970 - animationStartedAt) * 1000))
-        let column = activeAnimation.column(atMilliseconds: elapsed)
-        statusItem.button?.image = petIcon(animation: activeAnimation, column: column, dotColor: activeDotColor)
-        applyTitle() // refresh the elapsed clock
+        let frame = activeAnimation.frameState(atMilliseconds: elapsed)
+        statusItem.button?.image = petIcon(animation: activeAnimation, column: frame.column, dotColor: activeDotColor)
+        applyTitle()
+
+        guard lastAnimationEnabled == true,
+              let milliseconds = frame.millisecondsUntilNextFrame else {
+            if !activeAnimation.spec.repeats {
+                DispatchQueue.main.async { [weak self] in self?.evaluate() }
+            }
+            return
+        }
+        let delay = max(0.01, Double(milliseconds) / 1000.0)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.animTimer = nil
+            self?.animStep()
+        }
+        timer.tolerance = min(0.02, delay * 0.1)
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
     }
 
     func applyTitle() {
@@ -1030,6 +1159,8 @@ final class StatusController: NSObject, NSMenuDelegate {
         if showTimer, startedAt > 0 {
             text += "  " + elapsed(max(0, Int(Date().timeIntervalSince1970 - startedAt)))
         }
+        guard text != lastRenderedTitle else { return }
+        lastRenderedTitle = text
         if text.isEmpty {
             button.imagePosition = .imageOnly
             button.attributedTitle = NSAttributedString(string: "")
@@ -1058,6 +1189,17 @@ final class StatusController: NSObject, NSMenuDelegate {
         let layout: PetAtlasLayout
     }
 
+    struct PetIconCacheKey: Hashable {
+        let petID: String
+        let size: Int
+        let row: Int
+        let column: Int
+        let dotColor: UInt32?
+    }
+
+    var petIconCache: [PetIconCacheKey: NSImage] = [:]
+    var fallbackIconCache: [Int: NSImage] = [:]
+
     lazy var selectedPet: LoadedPet? = loadSelectedPet()
 
     lazy var fallbackMark: NSImage = {
@@ -1068,9 +1210,37 @@ final class StatusController: NSObject, NSMenuDelegate {
     }()
 
     func petIcon(animation: PetAnimation, column: Int, dotColor: NSColor?) -> NSImage {
+        let hasPet = selectedPet != nil
+        let key = PetIconCacheKey(
+            petID: selectedPet?.id ?? "__fallback__",
+            size: petDisplaySize.points,
+            row: hasPet ? animation.spec.row : -1,
+            column: hasPet ? column : -1,
+            dotColor: colorKey(dotColor)
+        )
+        if let cached = petIconCache[key] { return cached }
         let frame = petFrame(row: animation.spec.row, column: column) ?? fallbackIcon()
-        guard let dotColor else { return frame }
-        return dotIcon(base: frame, color: dotColor)
+        let icon = dotColor.map { dotIcon(base: frame, color: $0) } ?? frame
+        icon.cacheMode = .always
+        petIconCache[key] = icon
+        return icon
+    }
+
+    func colorKey(_ color: NSColor?) -> UInt32? {
+        guard let color = color?.usingColorSpace(.sRGB) else { return nil }
+        func byte(_ value: CGFloat) -> UInt32 {
+            UInt32(max(0, min(255, Int((value * 255).rounded()))))
+        }
+        return byte(color.alphaComponent) << 24
+            | byte(color.redComponent) << 16
+            | byte(color.greenComponent) << 8
+            | byte(color.blueComponent)
+    }
+
+    func invalidatePetRenderCache() {
+        petIconCache.removeAll(keepingCapacity: true)
+        fallbackIconCache.removeAll(keepingCapacity: true)
+        needsRender = true
     }
 
     func availablePets() -> [LocalPet] {
@@ -1100,10 +1270,32 @@ final class StatusController: NSObject, NSMenuDelegate {
         let manifestURL = directory.appendingPathComponent("pet.json")
         guard let data = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let relativePath = manifest["spritesheetPath"] as? String,
-              let image = NSImage(contentsOf: directory.appendingPathComponent(relativePath)),
-              let representation = image.representations.max(by: { $0.pixelsWide < $1.pixelsWide }),
-              let layout = PetAtlasLayout(width: representation.pixelsWide, height: representation.pixelsHigh) else { return nil }
+              let relativePath = manifest["spritesheetPath"] as? String else { return nil }
+        let imageURL = directory.appendingPathComponent(relativePath)
+        guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              let layout = PetAtlasLayout(width: width, height: height) else { return nil }
+
+        let maxPoints = PetDisplaySize.allCases.map(\.points).max() ?? PetDisplaySize.large.points
+        let targetCellWidth = maxPoints * 2
+        let targetCellHeight = Int(ceil(Double(targetCellWidth * layout.cellHeight) / Double(layout.cellWidth)))
+        let thumbnailLimit = max(targetCellWidth * layout.columns, targetCellHeight * layout.rows)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: thumbnailLimit,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = NSImage(
+            cgImage: thumbnail,
+            size: NSSize(width: thumbnail.width, height: thumbnail.height)
+        )
+        image.cacheMode = .always
         return LoadedPet(id: petID, image: image, layout: layout)
     }
 
@@ -1124,16 +1316,21 @@ final class StatusController: NSObject, NSMenuDelegate {
             return true
         }
         frame.isTemplate = false
+        frame.cacheMode = .always
         return frame
     }
 
     func fallbackIcon() -> NSImage {
+        if let cached = fallbackIconCache[petDisplaySize.points] { return cached }
         let side = CGFloat(petDisplaySize.points)
         let inset = max(1, side * 0.05)
-        return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
             self.fallbackMark.draw(in: rect.insetBy(dx: inset, dy: inset), from: .zero, operation: .sourceOver, fraction: 1)
             return true
         }
+        image.cacheMode = .always
+        fallbackIconCache[petDisplaySize.points] = image
+        return image
     }
 
     func dotIcon(base: NSImage, color: NSColor) -> NSImage {
@@ -1146,6 +1343,7 @@ final class StatusController: NSObject, NSMenuDelegate {
             return true
         }
         img.isTemplate = false
+        img.cacheMode = .always
         return img
     }
 

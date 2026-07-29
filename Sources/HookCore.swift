@@ -111,6 +111,11 @@ enum PetAnimation: String {
         let repeats: Bool
     }
 
+    struct FrameState: Equatable {
+        let column: Int
+        let millisecondsUntilNextFrame: Int?
+    }
+
     var spec: Spec {
         switch self {
         case .idle:
@@ -138,18 +143,29 @@ enum PetAnimation: String {
         spec.frameDurationsMilliseconds.reduce(0, +)
     }
 
-    func column(atMilliseconds elapsedMilliseconds: Int) -> Int {
+    func frameState(atMilliseconds elapsedMilliseconds: Int) -> FrameState {
         let durations = spec.frameDurationsMilliseconds
-        guard !durations.isEmpty else { return 0 }
+        guard !durations.isEmpty else {
+            return FrameState(column: 0, millisecondsUntilNextFrame: nil)
+        }
         let total = totalDurationMilliseconds
         let elapsed = max(0, elapsedMilliseconds)
+        if !spec.repeats, elapsed >= total {
+            return FrameState(column: durations.count - 1, millisecondsUntilNextFrame: nil)
+        }
         let position = spec.repeats ? elapsed % total : min(elapsed, total - 1)
         var boundary = 0
         for (column, duration) in durations.enumerated() {
             boundary += duration
-            if position < boundary { return column }
+            if position < boundary {
+                return FrameState(column: column, millisecondsUntilNextFrame: boundary - position)
+            }
         }
-        return durations.count - 1
+        return FrameState(column: durations.count - 1, millisecondsUntilNextFrame: nil)
+    }
+
+    func column(atMilliseconds elapsedMilliseconds: Int) -> Int {
+        frameState(atMilliseconds: elapsedMilliseconds).column
     }
 
     static func fallback(state: String, label: String) -> PetAnimation {
